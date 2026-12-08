@@ -4,20 +4,27 @@
 module Echidna.Worker.Fuzz (runFuzzWorker) where
 
 import Control.Concurrent.STM (atomically, dupTChan)
-import Control.Monad (forM_, replicateM, void)
+import Control.Exception (evaluate)
+import Control.Monad (forM, forM_, replicateM, void)
 import Control.Monad.Catch (MonadThrow)
 import Control.Monad.Random.Strict (MonadRandom, evalRandT, getRandom)
 import Control.Monad.Reader (MonadReader, ask, asks, liftIO)
-import Control.Monad.State.Strict (MonadIO, MonadState, StateT, gets, runStateT)
+import Control.Monad.State.Strict (MonadIO, MonadState, StateT, gets, modify', runStateT)
 import Control.Monad.Trans (lift)
+import Data.Bits ((.&.))
 import Data.IORef (atomicModifyIORef', readIORef)
 import Data.List.NonEmpty qualified as NE
 import Data.Map (Map)
+import Data.Map qualified as Map
+import Data.Vector qualified as V
+import GHC.Clock (getMonotonicTime)
+import System.IO (hPutStrLn, stderr)
 import System.Random (mkStdGen)
 
 import EVM.Types hiding (Env, Frame(state), Gas)
 
 import Echidna.ABI
+import Echidna.GPU (Gpu(..), SeqSummary(..), gpuFromEnv, openMask, runGpuBatch)
 import Echidna.Mutator.Corpus
 import Echidna.Orphans.Rand ()
 import Echidna.Shrink (isShrinkable, shrinkWorkerTests)
@@ -25,6 +32,7 @@ import Echidna.Transaction
 import Echidna.Types.Campaign
 import Echidna.Types.Config
 import Echidna.Types.Random (rElem)
+import Echidna.Types.Solidity (SolConf(..))
 import Echidna.Types.Test
 import Echidna.Types.Test qualified as Test
 import Echidna.Types.Tx (Tx)
@@ -57,6 +65,12 @@ runFuzzWorker callback onReady vm dict workerId initialCorpus testLimit = do
                          , genDict = dict { defSeed = effectiveSeed }
                          }
 
+  solConf <- asks (.cfg.solConf)
+  let deployed = case Map.lookup (LitAddr solConf.contractAddr) vm.env.contracts of
+        Just Contract{code = RuntimeCode (ConcreteRuntimeCode bs)} -> Just bs
+        _ -> Nothing
+  gpu <- liftIO $ gpuFromEnv solConf.contractAddr deployed
+
   flip runStateT initialState $ do
     flip evalRandT (mkStdGen effectiveSeed) $ do
       lift callback
@@ -66,10 +80,10 @@ runFuzzWorker callback onReady vm dict workerId initialCorpus testLimit = do
       -- first.
       chan <- liftIO $ atomically $ dupTChan bus
       lift onReady
-      run chan
+      run gpu chan
 
   where
-  run chan = do
+  run gpu chan = do
     checkMessages vm chan
     testRefs <- asks (.testRefs)
     tests <- liftIO $ traverse readIORef testRefs
@@ -90,24 +104,48 @@ runFuzzWorker callback onReady vm dict workerId initialCorpus testLimit = do
 
        -- we shrink first before going back to fuzzing
        | any (isShrinkable shrinkLimit workerId) tests ->
-         shrink >> lift callback >> run chan
+         shrink >> lift callback >> run gpu chan
 
        -- no shrinking work, fuzz
        | (null tests || any isOpen tests) && ncalls < testLimit ->
-         fuzz >> lift callback >> run chan
+         fuzz gpu >> lift callback >> run gpu chan
 
        -- Test limit reached. Close any open optimization tests so they
        -- enter the shrink loop above, same as other test types.
        | ncalls >= testLimit && any (\t -> isOpen t && isOptimizationTest t) tests -> do
          liftIO $ forM_ testRefs $ \testRef ->
             atomicModifyIORef' testRef (\test -> (closeOptimizationTest test, ()))
-         lift callback >> run chan
+         lift callback >> run gpu chan
 
        -- no more work to do, exit
        | otherwise ->
          lift callback >> pure TestLimitReached
 
-  fuzz = randseq vm.env.contracts >>= \txs -> fst <$> callseq vm txs False
+  fuzz gpu = case gpu of
+    Nothing -> randseq vm.env.contracts >>= \txs -> fst <$> callseq vm txs False
+    Just g -> vm <$ fuzzOnGpu g
+
+  -- Experimental: generate a batch of sequences and run it on the GPU. Only the
+  -- sequences that falsify an open property, reach a block not covered before,
+  -- or contain a call the GPU cannot run are executed again by hevm, which
+  -- updates tests, coverage and corpus as usual. The rest only count as calls.
+  fuzzOnGpu g = do
+    t0 <- liftIO getMonotonicTime
+    seqs <- V.replicateM g.batch (randseq vm.env.contracts)
+    _ <- liftIO $ evaluate (V.foldl' (\acc txs -> acc + length txs) 0 seqs)
+    t1 <- liftIO getMonotonicTime
+    selectors <- asks (.functionSelectors)
+    summaries <- liftIO $ runGpuBatch g selectors seqs
+    t2 <- liftIO getMonotonicTime
+    testRefs <- asks (.testRefs)
+    replays <- fmap sum . forM (V.toList (V.zip seqs summaries)) $ \(txs, summary) -> do
+      tests <- liftIO $ traverse readIORef testRefs
+      if summary.needsCpu || summary.failed .&. openMask g tests /= 0
+        then 1 <$ callseq vm txs False
+        else 0 <$ modify' (\workerState -> workerState { ncalls = workerState.ncalls + length txs })
+    t3 <- liftIO getMonotonicTime
+    liftIO $ hPutStrLn stderr $ "gpu batch: generate " <> show (t1 - t0) <> " s, gpu " <> show (t2 - t1)
+      <> " s, replay " <> show (t3 - t2) <> " s (" <> show (replays :: Int) <> " sequences)"
 
   -- TODO: Shrinking only this worker's tests makes some workers run longer as
   -- they work less on their test limit portion during shrinking. We should move
