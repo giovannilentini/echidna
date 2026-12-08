@@ -1,0 +1,158 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../u256/u256.glsl"
+#include "../flags/evm.glsl"
+#include "../flags/contract.glsl"
+
+// One thread = one fuzzing sequence, advanced by one call per dispatch. The
+// host sends the calldata, the shader runs the call and then every echidna_
+// property (without keeping their storage changes), and writes the results.
+// Storage stays in the GPU buffer between dispatches unless mode says otherwise.
+layout(local_size_x = 64) in;
+
+const uint MODE_RESET = 0u;   // storage = state after the constructor, nothing runs
+const uint MODE_STEP = 1u;    // storage stays on the GPU
+const uint MODE_SYNC = 2u;    // storage read from and written back to the State buffer
+
+// Per thread: calldata words (big-endian, as in evm.glsl), then its size in bytes
+// (NO_CALL = no transaction this step, Echidna's NoCall: only the properties run),
+// then the call value (8 little-endian limbs, like U256).
+const uint IN_STRIDE = 18u;
+layout(std430, set = 0, binding = 0) readonly buffer In { uint ins[]; };
+// Per thread: status, execution gas, refund, how the call ended (END_NONE, or
+// end block * END_CLASSES + class, like Echidna's last-instruction result), return word (8), slot 0 after
+// the call (8), properties that did not return true (bit p) or reverted (bit 16 + p),
+// properties that fell back (bit p),
+// blocks covered by the call and the properties (2 words).
+const uint OUT_STRIDE = 24u;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uint outs[]; };
+layout(std430, set = 0, binding = 2) buffer Cov { uint coverage[]; };
+// Per thread, MODE_SYNC only: entries used, then STORE_N x (key, value).
+const uint STATE_STRIDE = 1u + uint(STORE_N) * 16u;
+layout(std430, set = 0, binding = 4) buffer State { uint states[]; };
+
+layout(push_constant) uniform Params {
+    uint count;
+    uint mode;
+} params;
+
+const uint GAS_LIMIT = 12500000u;  // Echidna's default per-transaction gas limit
+const uint NO_CALL = 0xffffffffu;
+const uint END_NONE = 0xffffffffu;
+const uint END_CLASSES = 5u;  // 1 returned (not true), 2 reverted, 3 error, 4 returned true
+const uint H_SKIPPED = 0u;
+// Entries used in the storage table, kept in the scratch buffer after evm.glsl's layout.
+const uint OFF_SN = SCRATCH_WORDS;
+
+void load_call(uint t) {
+    for (int j = 0; j < 9; j++) cd[j] = ins[t * IN_STRIDE + uint(j)];
+    cdsize = ins[t * IN_STRIDE + 9u];
+    for (int j = 0; j < 8; j++) callvalue.w[j] = ins[t * IN_STRIDE + 10u + uint(j)];
+}
+
+void set_call(uint sel) {
+    cd[0] = sel;
+    for (int j = 1; j < 9; j++) cd[j] = 0u;
+    cdsize = 4u;
+    callvalue = u_zero();
+}
+
+// Runs one call on the current storage. Storage changes are kept only if `commit`.
+uint execute(bool commit) {
+    uint saved_n = s_n;
+    for (uint i = 0u; i < s_n; i++) {
+        U256 v = s_val(i);
+        sc_set(OFF_SAVED + i * 8u, v); set_orig(i, v); set_warm(i, false);
+    }
+    sp = 0;
+    for (uint i = 0u; i < msize_w * 8u; i++) mem_put(i, 0u);
+    msize_w = 0u;
+    gas_used = 0u; gas_limit = GAS_LIMIT; refund = 0; nlogs = 0u; ret_word = u_zero();
+    uint h = run_code();
+    if (h == H_ERROR) gas_used = gas_limit;
+    if (!commit || h != H_RETURN) {
+        s_n = saved_n;
+        for (uint i = 0u; i < s_n; i++) set_val(i, sc_get(OFF_SAVED + i * 8u));
+    }
+    return h;
+}
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= params.count) return;
+    tid = t; nthreads = params.count;
+    msize_w = 0u;
+
+    if (params.mode == MODE_RESET) {
+        // State after the constructor: flag0 = flag1 = true, packed in slot 0.
+        s_n = 1u; set_key(0u, u_zero()); set_val(0u, u_small(0x0101u));
+        for (uint i = 0u; i < MEM_BYTES / 4u; i++) mem_put(i, 0u);
+        scratch[OFF_SN * nthreads + tid] = s_n;
+        return;
+    }
+
+    uint sb = t * STATE_STRIDE;
+    if (params.mode == MODE_SYNC) {
+        s_n = min(states[sb], uint(STORE_N));
+        for (uint i = 0u; i < s_n; i++) {
+            U256 k, v;
+            for (int j = 0; j < 8; j++) {
+                k.w[j] = states[sb + 1u + i * 16u + uint(j)];
+                v.w[j] = states[sb + 9u + i * 16u + uint(j)];
+            }
+            set_key(i, k); set_val(i, v);
+        }
+    } else {
+        s_n = scratch[OFF_SN * nthreads + tid];
+    }
+    for (int i = 0; i < (NBLOCKS + 31) / 32; i++) cov[i] = 0u;
+
+    load_call(t);
+    uint h;
+    if (cdsize == NO_CALL) {
+        h = H_SKIPPED;
+        gas_used = 0u; refund = 0; nlogs = 0u; ret_word = u_zero();
+    } else {
+        h = execute(true);
+    }
+    uint base = t * OUT_STRIDE;
+    outs[base] = h;
+    outs[base + 1u] = gas_used;
+    outs[base + 2u] = uint(refund);
+    uint end_class = h == H_RETURN ? (u_eq(ret_word, u_small(1u)) ? 4u : 1u) : h;
+    outs[base + 3u] = (h == H_RETURN || h == H_REVERT || h == H_ERROR)
+        ? uint(end_block) * END_CLASSES + end_class : END_NONE;
+    for (int j = 0; j < 8; j++) outs[base + 4u + uint(j)] = ret_word.w[j];
+    int z = slot(u_zero());
+    for (int j = 0; j < 8; j++) outs[base + 12u + uint(j)] = z < 0 ? 0u : s_val(uint(z)).w[j];
+
+    uint failed = 0u, fell_back = 0u;
+    if (h != H_FALLBACK) {
+        for (uint p = 0u; p < NPROPS; p++) {
+            set_call(PROP_SEL[p]);
+            uint hp = execute(false);
+            if (hp == H_FALLBACK) fell_back |= 1u << p;
+            else if (hp != H_RETURN || u_iszero(ret_word)) failed |= 1u << p;
+            if (hp == H_REVERT) failed |= 1u << (16u + p);
+        }
+    }
+    outs[base + 20u] = failed;
+    outs[base + 21u] = fell_back;
+    outs[base + 22u] = cov[0];
+    outs[base + 23u] = (NBLOCKS + 31) / 32 > 1 ? cov[1] : 0u;
+
+    // The next dispatch starts with msize_w = 0, so leave memory clean.
+    for (uint i = 0u; i < msize_w * 8u; i++) mem_put(i, 0u);
+    scratch[OFF_SN * nthreads + tid] = s_n;
+    if (params.mode == MODE_SYNC) {
+        states[sb] = s_n;
+        for (uint i = 0u; i < s_n; i++) {
+            U256 k = s_key(i), v = s_val(i);
+            for (int j = 0; j < 8; j++) {
+                states[sb + 1u + i * 16u + uint(j)] = k.w[j];
+                states[sb + 9u + i * 16u + uint(j)] = v.w[j];
+            }
+        }
+    }
+    for (int i = 0; i < (NBLOCKS + 31) / 32; i++) if (cov[i] != 0u) atomicOr(coverage[i], cov[i]);
+}
