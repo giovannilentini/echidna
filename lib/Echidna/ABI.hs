@@ -2,7 +2,6 @@ module Echidna.ABI where
 
 import Control.Monad (liftM2, liftM3, foldM, replicateM, zipWithM)
 import Control.Monad.Random.Strict (MonadRandom, join, getRandom, getRandoms, getRandomR, uniform, fromList)
-import Control.Monad.Random.Strict qualified as Random
 import Data.Bifunctor (first)
 import Data.Binary.Put (runPut, putWord32be, putByteString)
 import Data.BinaryWord (unsignedWord)
@@ -224,7 +223,7 @@ getRandomPow n = if n <= 0 then return 0 else
    -- uniformly generate a number from 20 to n
    mexp <- getRandomR (20, n)
    -- uniformly generate a number from the range 2 ^ (mexp / 2) to 2 ^ mexp
-   getRandomR (2 ^ (mexp `div` 2), 2 ^ mexp)
+   getRandomR (bit (mexp `div` 2), bit mexp)
 
 -- Generate a random unsigned integer with the following distribution:
 -- * 9% (2/21) uniformly from 0 to 1024
@@ -233,10 +232,10 @@ getRandomPow n = if n <= 0 then return 0 else
 -- * 4% (1/21) using the getRandomPow function
 getRandomUint :: MonadRandom m => Int -> m Integer
 getRandomUint n =
-  join $ Random.weighted
+  join $ weightedInt
     [ (getRandomR (0, 1023), 2)
-    , (getRandomR (0, 2 ^ n - 5), 16)
-    , (getRandomR (2 ^ n - 5, 2 ^ n - 1), 2)
+    , (getRandomR (0, bit n - 5), 16)
+    , (getRandomR (bit n - 5, bit n - 1), 2)
     , (getRandomPow (n - 5), 1)
     ]
 
@@ -245,9 +244,9 @@ getRandomUint n =
 -- * 90% uniformly from the range -1 * 2 ^ (n - 1) to 2 ^ (n - 1) - 1.
 getRandomInt :: MonadRandom m => Int -> m Integer
 getRandomInt n =
-  getRandomR =<< Random.weighted
+  getRandomR =<< weightedInt
     [ ((-1023, 1023), 1)
-    , (((-1) * 2 ^ (n - 1), 2 ^ (n - 1) - 1), 9)
+    , ((negate (bit (n - 1)), bit (n - 1) - 1), 9)
     ]
 
 -- | Synthesize a random 'AbiValue' given its 'AbiType'. Doesn't use a dictionary.
@@ -265,13 +264,13 @@ mutateNum x =
                    <*> (fromIntegral <$> getRandomR (0, toInteger x))
 
 fixAbiUInt :: Int -> Word256 -> AbiValue
-fixAbiUInt n x = AbiUInt n (x `mod` ((2 ^ n) - 1))
+fixAbiUInt n x = AbiUInt n (x `mod` (bit n - 1))
 
 fixAbiInt :: Int -> Int256 -> AbiValue
 fixAbiInt n x =
-  if x <= -(2 ^ (n - 1))
-     then AbiInt n (-(2 ^ n))
-     else AbiInt n (x `mod` (2 ^ (n - 1) - 1))
+  if x <= -(bit (n - 1))
+     then AbiInt n (-(bit n))
+     else AbiInt n (x `mod` (bit (n - 1) - 1))
 
 -- | Given a way to generate random 'Word8's and a 'ByteString' b of length l,
 -- generate between 0 and 2l 'Word8's and insert them into b at random indices.
@@ -497,7 +496,7 @@ genAbiValueM' genDict funcName depth t =
                liftM2 (\n -> AbiBytesDynamic . BS.pack . take n)
                  (getRandomR (1, 32)) getRandoms
              else
-               join $ Random.weighted
+               join $ weightedInt
                  [ (do
                      sig@(_, types) <- uniform filteredSigs
                      params <- V.fromList <$> mapM (genAbiValueM' genDict "" $ depth + 1) types
